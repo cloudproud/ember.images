@@ -1,0 +1,124 @@
+# Tests and publishes the images of `main`, and every day moves them to the official images' current digests.
+name: Publish
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+
+jobs:
+  bases:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      revision: ${{ steps.bases.outputs.revision }}
+      variants: ${{ steps.bases.outputs.variants }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: github.event_name != 'push'
+        run: |
+          make -C postgres update
+          if ! git diff --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -am 'build(postgres): update the official images'
+            git push
+          fi
+      - id: bases
+        run: |
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "variants=$(cut -d' ' -f1 postgres/bases | jq -Rnc '[inputs]')" >> "$GITHUB_OUTPUT"
+
+  postgres:
+    needs: bases
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(needs.bases.outputs.variants) }}
+    env:
+      IMAGE: ghcr.io/cloudproud/ember-postgres
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bases.outputs.revision }}
+          persist-credentials: false
+      - run: make -C postgres lint test VARIANT="$VARIANT"
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # Pushes the image just tested under the tag of its inputs, unless an earlier run did. Without a digest in the
+      # outputs it is published already.
+      - id: push
+        run: |
+          digest() {
+            local out
+            if out=$(docker buildx imagetools inspect "$IMAGE:$1" --format '{{.Manifest.Digest}}' 2>&1); then
+              echo "$out"
+            elif ! grep -q 'not found' <<< "$out"; then
+              echo "$out" >&2
+              return 1
+            fi
+          }
+          list=$(make -s -C postgres tags VARIANT="$VARIANT")
+          mapfile -t tags <<< "$list"
+          digest=$(digest "${tags[0]}")
+          if [ -z "$digest" ]; then
+            docker tag "ember-postgres:$VARIANT" "$IMAGE:${tags[0]}"
+            docker push "$IMAGE:${tags[0]}"
+            digest=$(digest "${tags[0]}")
+            test -n "$digest"
+          elif [ "$digest" = "$(digest "$VARIANT")" ]; then
+            echo "$IMAGE:${tags[0]} is published"
+            exit 0
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "moving=${tags[*]:1}" >> "$GITHUB_OUTPUT"
+      - if: steps.push.outputs.digest
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          output-file: sbom.spdx.json
+          upload-artifact: false
+      - if: steps.push.outputs.digest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - if: steps.push.outputs.digest
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: sbom.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      # Last, so these tags only ever name an attested image.
+      - if: steps.push.outputs.digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          MOVING: ${{ steps.push.outputs.moving }}
+        run: |
+          for tag in $MOVING; do
+            docker buildx imagetools create --prefer-index=false -t "$IMAGE:$tag" "$IMAGE@$DIGEST"
+          done

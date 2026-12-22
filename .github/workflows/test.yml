@@ -2,8 +2,6 @@ name: Test
 
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
@@ -20,6 +18,3 @@ jobs:
         with:
           persist-credentials: false
       - run: make -C postgres lint test-all
-        env:
-          # Reads the sensor's releases while cloudproud/ember.postgresql is private.
-          GH_TOKEN: ${{ secrets.SENSOR_TOKEN || github.token }}

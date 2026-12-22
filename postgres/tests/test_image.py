@@ -1,4 +1,4 @@
-"""Tests of the image IMAGE, built on the official image BASE, with Docker (`make test`).
+"""Tests of the image IMAGE, built on the official image BASE of PostgreSQL MAJOR, with Docker (`make test`).
 
 Each test runs `ember-receiver` (RUNTIME, the public runtime's conformance tools) as the platform: it writes a connection
 key, accepts signed enrollment and sealed captures, stops when a capture shows MARKER in plain text, and lists what it
@@ -17,7 +17,8 @@ import uuid
 
 IMAGE, BASE, RUNTIME = os.environ["IMAGE"], os.environ["BASE"], os.environ["RUNTIME"]
 MARKER = "ember-secret-literal"
-DATA = "/var/lib/postgresql/data"
+# Where the official image declares its volume.
+DATA = "/var/lib/postgresql" if int(os.environ["MAJOR"]) >= 18 else "/var/lib/postgresql/data"
 ADDRESS = "db.internal:5432"
 CONFIGURED = {"EMBER_NODE": "shop-db", "EMBER_ADDRESSES": ADDRESS}
 
@@ -101,6 +102,9 @@ class Image(unittest.TestCase):
         done = docker("logs", self.server)
         return done.stdout + done.stderr
 
+    def assert_logged(self, text):
+        until(lambda: text in self.logs(), lambda: f"no {text!r} in the log:\n{self.logs()}")
+
     def results(self):
         return set(docker("exec", self.platform, "cat", "/work/results").stdout.splitlines())
 
@@ -109,6 +113,7 @@ class Image(unittest.TestCase):
         want = {f"registration shop-db database_cluster {ADDRESS}", "event shop-db db", "event shop-db db_session",
                 "database shop-db"}
         until(lambda: want <= self.results(), lambda: f"received {self.results()}, want {want}:\n{self.logs()}")
+        self.assert_logged("ember: instance registered node=shop-db")
 
     def assert_without_ember(self, reason):
         self.assertEqual(self.sql("SHOW shared_preload_libraries"), "")
@@ -171,11 +176,19 @@ class Image(unittest.TestCase):
                 self.assert_without_ember(reason)
 
     def test_invalid_settings_and_unreachable_platform(self):
-        for env in ({"EMBER_NODE": "not a name"}, {"EMBER_ADDRESSES": "'"}, {"EMBER_API_URL": "ftp://127.0.0.1"},
-                    {"EMBER_API_URL": "http://127.0.0.1:9"}):
+        docker("exec", self.platform, "sh", "-c", f"echo emberkey1_{MARKER} > /work/invalid")
+        for env, logged in (
+            ({"EMBER_NODE": "not a name"}, "ember: cannot start standalone sender"),
+            ({"EMBER_ADDRESSES": "'"}, "ember: cannot start standalone sender"),
+            ({"EMBER_API_URL": "ftp://127.0.0.1"}, "ember: cannot start standalone sender"),
+            ({"EMBER_KEY_FILE": "/run/secrets/invalid"}, "ember: cannot start the sender"),
+            ({"EMBER_API_URL": "http://127.0.0.1:9"}, "tcp connect error: Connection refused"),
+        ):
             with self.subTest(env=env):
                 self.start(env={**CONFIGURED, **env})
+                self.assert_logged(logged)
                 self.assertEqual(self.sql("SELECT 1"), "1")
+                self.assertNotIn(MARKER, self.logs())
         self.assertEqual(self.results(), set())
 
     def test_key_in_the_environment(self):
@@ -203,8 +216,7 @@ class Image(unittest.TestCase):
                "python:3-alpine", "python", "-c", PROXY, port.decode())
         env = {**CONFIGURED, "EMBER_API_URL": "https://localhost:8443"}
         self.start(env=env)
-        self.sql("SELECT 1")
-        time.sleep(3)
+        self.assert_logged("invalid peer certificate: UnknownIssuer")
         self.assertEqual(self.results(), set(), "the sender accepted an unknown CA")
         trusting = f"{self.id}-trusting"
         self.addCleanup(docker, "rmi", "-f", trusting, check=False)
