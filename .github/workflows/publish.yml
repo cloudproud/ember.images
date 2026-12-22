@@ -83,7 +83,11 @@ jobs:
           digest=$(digest "${tags[0]}")
           if [ -z "$digest" ]; then
             docker tag "ember-postgres:$VARIANT" "$IMAGE:${tags[0]}"
-            docker push "$IMAGE:${tags[0]}"
+            # GHCR answers `unknown blob` when the variants' jobs upload a layer they share at the same time.
+            for wait in 10 30 0; do
+              docker push -q "$IMAGE:${tags[0]}" && break
+              sleep "$wait"
+            done
             digest=$(digest "${tags[0]}")
             test -n "$digest"
           elif [ "$digest" = "$(digest "$VARIANT")" ]; then
